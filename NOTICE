@@ -1,0 +1,16 @@
+screenpipe-capture
+==================
+
+This repository is an independent MIT-licensed mirror of the capture crates
+(`screenpipe-screen`, `screenpipe-a11y`, and sibling workspace crates) derived
+from the last MIT-licensed snapshot of mediar-ai/screenpipe (commit 892199f74)
+plus MIT-licensed patches from Meridiona/screenpipe-fork (commit 61332b8a).
+
+  * Upstream MIT license and copyright notice are preserved verbatim in LICENSE.md.
+  * The `ee/` directory (Screenpipe Enterprise License) has been removed; this
+    repository contains ONLY MIT / Apache-2.0 licensed material.
+  * No code at or after mediar-ai/screenpipe's commercial relicense commit
+    (81e412ff5) is included.
+
+Trademark: "Screenpipe" is a trademark of mediar-ai. This mirror is maintained
+solely as a reproducible build dependency and implies no endorsement.
