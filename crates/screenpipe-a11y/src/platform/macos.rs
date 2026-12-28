@@ -170,6 +170,7 @@ pub struct UiRecorder {
 pub struct RecordingHandle {
     stop: Arc<AtomicBool>,
     events_rx: Receiver<UiEvent>,
+    wakes: Vec<Arc<LoopWake>>,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
@@ -177,6 +178,9 @@ impl RecordingHandle {
     /// Stop the recording
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
+        for wake in &self.wakes {
+            wake.wake();
+        }
         for t in self.threads {
             let _ = t.join();
         }
@@ -288,6 +292,7 @@ impl UiRecorder {
         let stop = Arc::new(AtomicBool::new(false));
         let start_time = Instant::now();
 
+        let mut wakes = Vec::new();
         let mut threads = Vec::new();
 
         // Shared state for current app/window between threads (lock-free)
@@ -305,8 +310,24 @@ impl UiRecorder {
             let app1 = current_app.clone();
             let window1 = current_window.clone();
             let feed1 = activity_feed.clone();
+            let tap_wake = Arc::new(LoopWake::new());
+            wakes.push(tap_wake.clone());
+            let clipboard_wake = Arc::new(LoopWake::new());
+            if self.config.capture_clipboard {
+                wakes.push(clipboard_wake.clone());
+            }
             threads.push(thread::spawn(move || {
-                run_event_tap(tx1, stop1, start_time, config1, app1, window1, feed1);
+                run_event_tap(
+                    tx1,
+                    stop1,
+                    start_time,
+                    config1,
+                    app1,
+                    window1,
+                    feed1,
+                    tap_wake,
+                    clipboard_wake,
+                );
             }));
         } else {
             tracing::warn!(
@@ -323,8 +344,18 @@ impl UiRecorder {
                 let config_p = self.config.clone();
                 let app_p = current_app.clone();
                 let window_p = current_window.clone();
+                let clipboard_wake = Arc::new(LoopWake::new());
+                wakes.push(clipboard_wake.clone());
                 threads.push(thread::spawn(move || {
-                    run_clipboard_poller(stop_p, tx_p, config_p, start_time, app_p, window_p);
+                    run_clipboard_poller(
+                        stop_p,
+                        tx_p,
+                        config_p,
+                        start_time,
+                        app_p,
+                        window_p,
+                        clipboard_wake,
+                    );
                 }));
             }
         }
@@ -336,14 +367,25 @@ impl UiRecorder {
         let config2 = self.config.clone();
         let app2 = current_app.clone();
         let window2 = current_window.clone();
+        let observer_wake = Arc::new(LoopWake::new());
+        wakes.push(observer_wake.clone());
         threads.push(thread::spawn(move || {
-            run_app_observer(tx2, stop2, start_time, config2, app2, window2);
+            run_app_observer(
+                tx2,
+                stop2,
+                start_time,
+                config2,
+                app2,
+                window2,
+                observer_wake,
+            );
         }));
 
         Ok((
             RecordingHandle {
                 stop,
                 events_rx: rx,
+                wakes,
                 threads,
             },
             activity_feed,
@@ -484,13 +526,6 @@ fn clipboard_event(
 /// clipboard contents.
 const CLIPBOARD_POLL_INTERVAL_MS: u64 = 750;
 
-/// Granularity at which the poller's sleep checks the stop flag. Capping
-/// at 100ms bounds shutdown latency — without this, the recorder takes up
-/// to a full `CLIPBOARD_POLL_INTERVAL_MS` to exit on stop because
-/// `thread::sleep` is uninterruptible. Choose the smaller of the two so
-/// short test intervals don't get rounded up.
-const CLIPBOARD_STOP_CHECK_GRANULARITY_MS: u64 = 100;
-
 /// Operation marker for poll-detected clipboard mutations — distinguishes
 /// these from event-tap-driven 'c' (copy) / 'x' (cut) / 'v' (paste). The
 /// poller can't tell which gesture caused the change, only that one did.
@@ -515,26 +550,14 @@ fn run_clipboard_poller(
     start: Instant,
     current_app: Arc<ArcSwap<Option<String>>>,
     current_window: Arc<ArcSwap<Option<String>>>,
+    wake: Arc<LoopWake>,
 ) {
     // Seed with the current pasteboard generation so we don't fire an event for
     // pre-existing content copied before launching the recorder.
     let mut last_seen = get_clipboard_change_count();
+    let interval = std::time::Duration::from_millis(CLIPBOARD_POLL_INTERVAL_MS);
     while !stop.load(Ordering::Acquire) {
-        // Interruptible sleep: bounded by CLIPBOARD_STOP_CHECK_GRANULARITY_MS
-        // so a stop signal mid-interval doesn't strand the thread for the
-        // full poll interval. Worst-case shutdown latency = granularity.
-        let interval = std::time::Duration::from_millis(CLIPBOARD_POLL_INTERVAL_MS);
-        let slice = std::time::Duration::from_millis(CLIPBOARD_STOP_CHECK_GRANULARITY_MS);
-        let mut waited = std::time::Duration::ZERO;
-        while waited < interval {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            let remaining = interval - waited;
-            let nap = remaining.min(slice);
-            thread::sleep(nap);
-            waited += nap;
-        }
+        wake.wait_slice(interval, || stop.load(Ordering::Acquire));
         if stop.load(Ordering::Acquire) {
             return;
         }
@@ -680,10 +703,14 @@ impl TextBuffer {
         Some(s)
     }
 
-    fn should_flush(&self) -> bool {
+    /// Duration remaining before the buffered text should flush, or `None` if
+    /// no text is currently buffered.
+    fn time_until_flush(&self) -> Option<std::time::Duration> {
+        if self.chars.is_empty() {
+            return None;
+        }
         self.last_time
-            .map(|t| t.elapsed().as_millis() as u64 >= self.timeout_ms)
-            .unwrap_or(false)
+            .map(|t| std::time::Duration::from_millis(self.timeout_ms).saturating_sub(t.elapsed()))
     }
 }
 
@@ -762,6 +789,111 @@ impl Drop for InstalledTap {
     }
 }
 
+/// Bounded steady-state slice for macOS capture run loops.
+///
+/// `CFRunLoopRunInMode` resets its internal `_stopped` flag on entry, so a
+/// `CFRunLoopStop` that arrives in the narrow window before entering `mach_msg`
+/// is not latched. Keeping a 1s ceiling guarantees shutdown and refresh still
+/// complete promptly even in that race window while cutting idle wakeups from
+/// 100 Hz / 10 Hz down to 1 Hz.
+const IDLE_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct SendRunLoop(arc::R<cf::RunLoop>);
+
+// SAFETY: Apple documents `CFRunLoopStop` as thread-safe; `SendRunLoop` only
+// exposes `stop()` across threads and is dropped when the owning thread exits.
+unsafe impl Send for SendRunLoop {}
+
+/// Cross-thread wakeup handle for a run-loop or polling thread.
+///
+/// Callers must store their wakeup flag (`stop` / `refresh_requested`) with
+/// `Ordering::SeqCst` *before* calling `wake()`. `wake()` locks `self.rl`
+/// before calling `CFRunLoopStop` and `cvar.notify_all()`, matching
+/// `wait_slice()` holding `self.rl` while checking `should_wake()`.
+struct LoopWake {
+    rl: Mutex<Option<SendRunLoop>>,
+    cvar: parking_lot::Condvar,
+}
+
+struct LoopWakeGuard<'a>(&'a LoopWake);
+
+impl Drop for LoopWakeGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.rl.lock() = None;
+    }
+}
+
+impl LoopWake {
+    fn new() -> Self {
+        Self {
+            rl: Mutex::new(None),
+            cvar: parking_lot::Condvar::new(),
+        }
+    }
+
+    /// Register the calling thread's `CFRunLoop` so `wake()` can interrupt
+    /// `CFRunLoopRunInMode`. Cleared on drop so leaked observers (such as
+    /// `workspace_observers`) never retain a dead run loop.
+    fn register_current(&self) -> LoopWakeGuard<'_> {
+        let rl = cidre::arc::Retain::retained(cf::RunLoop::current());
+        *self.rl.lock() = Some(SendRunLoop(rl));
+        LoopWakeGuard(self)
+    }
+
+    /// Wake a sleeping `wait_slice()` or `CFRunLoopRunInMode()`.
+    fn wake(&self) {
+        let guard = self.rl.lock();
+        if let Some(ref rl) = *guard {
+            rl.0.stop();
+        }
+        self.cvar.notify_all();
+    }
+
+    /// Sleep up to `slice`, returning early if `should_wake()` becomes true.
+    fn wait_slice(&self, slice: std::time::Duration, should_wake: impl Fn() -> bool) {
+        let deadline = Instant::now() + slice;
+        let mut guard = self.rl.lock();
+        while !should_wake() {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            if self.cvar.wait_for(&mut guard, deadline - now).timed_out() {
+                return;
+            }
+        }
+    }
+}
+
+/// Wait one `CFRunLoop` slice on `run_loop_mode`.
+///
+/// When a mode has no sources or timers, `CFRunLoopRunInMode` returns
+/// `RunLoopRunResult::Finished` immediately (~1µs) without waiting. `Stopped`
+/// can likewise return before `slice` elapses. Sleeping via `wake.wait_slice`
+/// in those cases — unless `should_skip_sleep` is already true (e.g. `stop` or
+/// `refresh_requested` flipped) — prevents a 100% CPU busy-spin while keeping
+/// shutdown and refresh latency responsive (<1ms via `wake.wake()`).
+fn run_in_mode_or_sleep(
+    run_loop_mode: &cf::RunLoopMode,
+    slice: std::time::Duration,
+    wake: &LoopWake,
+    should_skip_sleep: impl Fn() -> bool,
+) -> cf::RunLoopRunResult {
+    let result = cf::RunLoop::run_in_mode(run_loop_mode, slice.as_secs_f64(), true);
+    if should_sleep_after_run_in_mode(&result) && !should_skip_sleep() {
+        wake.wait_slice(slice, should_skip_sleep);
+    }
+    result
+}
+
+fn should_sleep_after_run_in_mode(result: &cf::RunLoopRunResult) -> bool {
+    matches!(
+        result,
+        cf::RunLoopRunResult::Finished | cf::RunLoopRunResult::Stopped
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_event_tap(
     tx: Sender<UiEvent>,
     stop: Arc<AtomicBool>,
@@ -770,7 +902,10 @@ fn run_event_tap(
     current_app: Arc<ArcSwap<Option<String>>>,
     current_window: Arc<ArcSwap<Option<String>>>,
     activity_feed: Option<ActivityFeed>,
+    wake: Arc<LoopWake>,
+    clipboard_wake: Arc<LoopWake>,
 ) {
+    let _wake_guard = wake.register_current();
     // Build event mask - always include KEY_UP for activity tracking
     let mut mask = cg::EventType::LEFT_MOUSE_DOWN.mask()
         | cg::EventType::LEFT_MOUSE_UP.mask()
@@ -844,6 +979,7 @@ fn run_event_tap(
                     start,
                     poller_app,
                     poller_window,
+                    clipboard_wake,
                 );
             })
             .ok();
@@ -888,24 +1024,22 @@ fn run_event_tap(
 
     debug!("Event tap started");
 
-    // Short run-loop slices keep teardown responsive: when `stop` flips (tray
-    // quit), we re-check it within ~10ms and begin the synchronous teardown
-    // below. (Safety against ghost keystrokes does NOT depend on this latency
-    // — the callback already goes inert the instant `stop` is set — this just
-    // bounds how long the final buffer flush is delayed.)
+    // Adaptive run-loop slices keep idle wakeups at ~1 Hz (`IDLE_SLICE`)
+    // instead of 100 Hz polling. Active typing wakes immediately on
+    // `HandledSource` and trims the next wait to the exact remaining
+    // `text_timeout_ms`. Shutdown wakes in <1ms via `wake.wake()`
+    // (`CFRunLoopStop`), bounded by `IDLE_SLICE` if a stop races entry.
     while !stop.load(Ordering::Acquire) {
-        cf::RunLoop::run_in_mode(cf::RunLoopMode::default(), 0.01, true);
-
         // Release the lock BEFORE calling remove_pii — holding the mutex
         // during an expensive regex blocks the event-tap callback on every
         // KEY_DOWN, which can push the callback past the kernel's tap-timeout
         // (~1 s) and trigger a burst-replay of queued events (phantom keystrokes).
-        let drained = {
+        let (drained, next_slice) = {
             let mut buf = state.text_buf.lock();
-            if buf.should_flush() {
-                buf.flush()
-            } else {
-                None
+            match buf.time_until_flush() {
+                Some(rem) if rem.is_zero() => (buf.flush(), IDLE_SLICE),
+                Some(rem) => (None, rem.min(IDLE_SLICE)),
+                None => (None, IDLE_SLICE),
             }
         };
         if let Some(s) = drained {
@@ -920,6 +1054,14 @@ fn run_event_tap(
             event.window_title = (**state.current_window.load()).clone();
             let _ = state.tx.try_send(event);
         }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        run_in_mode_or_sleep(cf::RunLoopMode::default(), next_slice, &wake, || {
+            stop.load(Ordering::Acquire)
+        });
     }
 
     // Shutdown ordering matters here. The tap callback writes captured
@@ -1359,12 +1501,14 @@ fn run_app_observer(
     config: UiCaptureConfig,
     current_app: Arc<ArcSwap<Option<String>>>,
     current_window: Arc<ArcSwap<Option<String>>>,
+    observer_wake: Arc<LoopWake>,
 ) {
     // Held for this whole function — see `WORKSPACE_OBSERVER_LOCK`'s doc comment.
     // Declared before `workspace_observers` so Rust's reverse-drop-order runs
     // every `NotificationGuard::drop` (the `removeObserver:` calls) while this
     // is still locked, and only then releases it.
     let _workspace_observer_lock = WORKSPACE_OBSERVER_LOCK.lock();
+    let _wake_guard = observer_wake.register_current();
 
     let workspace = ns::Workspace::shared();
     let mut notification_center = workspace.notification_center();
@@ -1393,8 +1537,10 @@ fn run_app_observer(
             None,
             {
                 let refresh_requested = refresh_requested.clone();
+                let observer_wake = observer_wake.clone();
                 move |_note| {
                     refresh_requested.store(true, Ordering::SeqCst);
+                    observer_wake.wake();
                 }
             },
         ),
@@ -1404,8 +1550,10 @@ fn run_app_observer(
             None,
             {
                 let refresh_requested = refresh_requested.clone();
+                let observer_wake = observer_wake.clone();
                 move |_note| {
                     refresh_requested.store(true, Ordering::SeqCst);
+                    observer_wake.wake();
                 }
             },
         ),
@@ -1415,8 +1563,10 @@ fn run_app_observer(
             None,
             {
                 let refresh_requested = refresh_requested.clone();
+                let observer_wake = observer_wake.clone();
                 move |_note| {
                     refresh_requested.store(true, Ordering::SeqCst);
+                    observer_wake.wake();
                 }
             },
         ),
@@ -1426,8 +1576,10 @@ fn run_app_observer(
             None,
             {
                 let refresh_requested = refresh_requested.clone();
+                let observer_wake = observer_wake.clone();
                 move |_note| {
                     refresh_requested.store(true, Ordering::SeqCst);
+                    observer_wake.wake();
                 }
             },
         ),
@@ -1437,8 +1589,10 @@ fn run_app_observer(
             None,
             {
                 let refresh_requested = refresh_requested.clone();
+                let observer_wake = observer_wake.clone();
                 move |_note| {
                     refresh_requested.store(true, Ordering::SeqCst);
+                    observer_wake.wake();
                 }
             },
         ),
@@ -1508,11 +1662,17 @@ fn run_app_observer(
         // per-iteration since this loop — not its caller — is the long-lived
         // unit of work.
         cidre::objc::ar_pool(|| {
-            cf::RunLoop::run_in_mode(run_loop_mode, 0.1, true);
-
             if refresh_requested.swap(false, Ordering::SeqCst) {
                 reattach_observer();
             }
+
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+
+            run_in_mode_or_sleep(run_loop_mode, IDLE_SLICE, &observer_wake, || {
+                stop.load(Ordering::Acquire) || refresh_requested.load(Ordering::Acquire)
+            });
         });
     }
 
@@ -2247,8 +2407,13 @@ fn run_activity_only_tap(activity_feed: ActivityFeed, stop: Arc<AtomicBool>) {
 
     debug!("Activity-only event tap started");
 
+    let wake = LoopWake::new();
+    let _wake_guard = wake.register_current();
+
     while !stop.load(Ordering::Relaxed) {
-        cf::RunLoop::run_in_mode(cf::RunLoopMode::default(), 0.01, true);
+        run_in_mode_or_sleep(cf::RunLoopMode::default(), IDLE_SLICE, &wake, || {
+            stop.load(Ordering::Relaxed)
+        });
     }
 
     // Stop event delivery and drain BEFORE freeing the callback's user_info,
@@ -2519,5 +2684,173 @@ mod tests {
             Some("AB"),
             "post-stop threads wrote into text_buf despite stop flag"
         );
+    }
+
+    #[test]
+    fn test_should_sleep_after_run_in_mode() {
+        assert!(should_sleep_after_run_in_mode(
+            &cf::RunLoopRunResult::Finished
+        ));
+        assert!(should_sleep_after_run_in_mode(
+            &cf::RunLoopRunResult::Stopped
+        ));
+        assert!(!should_sleep_after_run_in_mode(
+            &cf::RunLoopRunResult::TimedOut
+        ));
+        assert!(!should_sleep_after_run_in_mode(
+            &cf::RunLoopRunResult::HandledSource
+        ));
+    }
+
+    /// Regression test for the 100% CPU busy-spin in `run_app_observer`:
+    /// on a fresh thread whose default CFRunLoop mode has no sources or timers,
+    /// `CFRunLoopRunInMode` returns `Finished` in ~1µs. `run_in_mode_or_sleep`
+    /// must sleep for `slice` instead of spinning, while still skipping the
+    /// sleep immediately when `stop` or `refresh_requested` is set.
+    #[test]
+    fn test_run_in_mode_or_sleep_empty_mode_sleeps_instead_of_spinning() {
+        let slice = std::time::Duration::from_millis(50);
+        let wake = LoopWake::new();
+
+        let (result, elapsed) = thread::spawn(move || {
+            let start = Instant::now();
+            let result = run_in_mode_or_sleep(cf::RunLoopMode::default(), slice, &wake, || false);
+            (result, start.elapsed())
+        })
+        .join()
+        .expect("empty run-loop thread should not panic");
+
+        assert_eq!(result, cf::RunLoopRunResult::Finished);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(40),
+            "empty CFRunLoop mode returned in {:?} instead of sleeping {:?}",
+            elapsed,
+            slice
+        );
+    }
+
+    #[test]
+    fn test_run_in_mode_or_sleep_skips_sleep_when_signaled() {
+        let slice = std::time::Duration::from_millis(200);
+        let stop = Arc::new(AtomicBool::new(true));
+        let wake = LoopWake::new();
+
+        let stop_clone = stop.clone();
+        let (result, elapsed) = thread::spawn(move || {
+            let start = Instant::now();
+            let result = run_in_mode_or_sleep(cf::RunLoopMode::default(), slice, &wake, || {
+                stop_clone.load(Ordering::Acquire)
+            });
+            (result, start.elapsed())
+        })
+        .join()
+        .expect("signaled run-loop thread should not panic");
+
+        assert_eq!(result, cf::RunLoopRunResult::Finished);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "expected immediate return when stop/refresh is set, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn test_run_in_mode_or_sleep_empty_mode_wakes_immediately() {
+        let slice = std::time::Duration::from_millis(500);
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(LoopWake::new());
+
+        let stop_worker = stop.clone();
+        let wake_worker = wake.clone();
+        let handle = thread::spawn(move || {
+            let start = Instant::now();
+            let result =
+                run_in_mode_or_sleep(cf::RunLoopMode::default(), slice, &wake_worker, || {
+                    stop_worker.load(Ordering::Acquire)
+                });
+            (result, start.elapsed())
+        });
+
+        thread::sleep(std::time::Duration::from_millis(20));
+        stop.store(true, Ordering::SeqCst);
+        wake.wake();
+
+        let (result, elapsed) = handle.join().expect("empty wake thread should not panic");
+        assert_eq!(result, cf::RunLoopRunResult::Finished);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "expected wake() to interrupt empty-mode sleep promptly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn test_run_in_mode_or_sleep_active_source_wakes_with_stopped() {
+        let slice = std::time::Duration::from_secs(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(LoopWake::new());
+        let (registered_tx, registered_rx) = bounded(1);
+
+        let stop_worker = stop.clone();
+        let wake_worker = wake.clone();
+        let handle = thread::spawn(move || {
+            let _guard = wake_worker.register_current();
+            let rl = cf::RunLoop::current();
+            let mode = cf::RunLoopMode::default();
+            let mut timer = cf::RunLoopTimer::with_handler(
+                cf::abs_time_current() + 60.0,
+                0.0,
+                cf::OptionFlags(0),
+                0,
+                |_| {},
+            );
+            rl.add_timer(&timer, mode);
+            let _ = registered_tx.send(());
+
+            let start = Instant::now();
+            let result = run_in_mode_or_sleep(mode, slice, &wake_worker, || {
+                stop_worker.load(Ordering::Acquire)
+            });
+            let elapsed = start.elapsed();
+
+            timer.invalidate();
+            rl.remove_timer(&timer, mode);
+            (result, elapsed)
+        });
+
+        registered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("worker failed to register run loop");
+        thread::sleep(std::time::Duration::from_millis(20));
+        stop.store(true, Ordering::SeqCst);
+        wake.wake();
+
+        let (result, elapsed) = handle.join().expect("active wake thread should not panic");
+        assert_eq!(result, cf::RunLoopRunResult::Stopped);
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "expected CFRunLoopStop to interrupt active run loop promptly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn test_text_buffer_time_until_flush() {
+        let mut buf = TextBuffer::new(500);
+        assert_eq!(buf.time_until_flush(), None);
+
+        buf.push('a');
+        let rem = buf
+            .time_until_flush()
+            .expect("non-empty buffer should schedule flush");
+        assert!(rem <= std::time::Duration::from_millis(500));
+
+        // Backspacing the only character leaves chars empty even though last_time is Some.
+        buf.push('\x08');
+        assert_eq!(buf.time_until_flush(), None);
+
+        buf.push('b');
+        buf.last_time = Some(Instant::now() - std::time::Duration::from_millis(600));
+        assert_eq!(buf.time_until_flush(), Some(std::time::Duration::ZERO));
     }
 }
